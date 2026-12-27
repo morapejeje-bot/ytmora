@@ -1,5 +1,5 @@
 import youtubeDl from 'youtube-dl-exec';
-import { existsSync } from 'fs';
+import { existsSync, mkdirSync } from 'fs';
 import path from 'path';
 
 export const QUALITY_PRESETS = {
@@ -58,7 +58,7 @@ export async function getInfo(urlOrQuery) {
 
   try {
     const isSearch = /^ytsearch/i.test(target);
-    const info = await youtubeDl(target, {
+    const raw = await youtubeDl(target, {
       dumpSingleJson: true,
       skipDownload: true,
       noWarnings: true,
@@ -67,7 +67,9 @@ export async function getInfo(urlOrQuery) {
       ...(isSearch ? { noPlaylist: true } : {})
     });
 
-    const isPlaylist = !!info.entries && ['playlist', 'multi_video'].includes(info._type);
+    const info = isSearch && Array.isArray(raw.entries) && raw.entries[0] ? raw.entries[0] : raw;
+
+    const isPlaylist = !isSearch && !!info.entries && ['playlist', 'multi_video'].includes(info._type);
     const heights = [...collectHeights(info)].sort((a, b) => a - b);
     const maxh = heights.length ? Math.max(...heights) : 0;
 
@@ -149,6 +151,8 @@ export async function download(urlOrQuery, opts = {}) {
   const playlist = !!opts.playlist;
   const isSearch = /^ytsearch/i.test(target);
 
+  mkdirSync(outDir, { recursive: true });
+
   let format;
   if (audio) {
     format = 'bestaudio/best';
@@ -197,7 +201,8 @@ export async function download(urlOrQuery, opts = {}) {
   if (opts.cookies) flags.cookies = opts.cookies;
 
   try {
-    const info = await youtubeDl(target, flags);
+    const rawInfo = await youtubeDl(target, flags);
+    const info = isSearch && Array.isArray(rawInfo.entries) && rawInfo.entries[0] ? rawInfo.entries[0] : rawInfo;
     const list = Array.isArray(info.entries) ? info.entries : [info];
     const success = [];
     const failed = [];

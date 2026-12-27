@@ -1,6 +1,6 @@
 {
   "name": "ytmora",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "yt-dlp wrapper + A2UI widget builder untuk Termux & Baileys",
   "type": "module",
   "main": "./src/index.js",
@@ -9,7 +9,7 @@
     "./a2ui": "./src/a2ui.js"
   },
   "bin": {
-    "ytmora": "./bin/ytmora.js"
+    "ytmora": "bin/ytmora.js"
   },
   "files": [
     "bin",
