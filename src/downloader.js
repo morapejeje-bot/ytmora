@@ -176,7 +176,7 @@ export async function download(urlOrQuery, opts = {}) {
     fragmentRetries: 10,
     socketTimeout: 15,
     ignoreErrors: true,
-    yesPlaylist: playlist && !isSearch,
+    ...(playlist && !isSearch ? { yesPlaylist: true } : {}),
     ...(isSearch ? { noPlaylist: true } : {})
   };
 
