@@ -1,6 +1,6 @@
 {
   "name": "ytmora",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "yt-dlp wrapper + A2UI widget builder untuk Termux & Baileys",
   "type": "module",
   "main": "./src/index.js",
@@ -16,9 +16,6 @@
     "src",
     "README.md"
   ],
-  "dependencies": {
-    "youtube-dl-exec": "^3.0.10"
-  },
   "engines": {
     "node": ">=18"
   },

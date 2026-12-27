@@ -11,9 +11,9 @@ export function buildA2UIWidget(info, opts = {}) {
   const subtitle = info.channel || '';
   const body = info.fallback_text || '';
   const fields = [
-    { label: 'Kualitas', value: info.available_qualities.join(', ') || '?' },
-    { label: 'Durasi', value: info.duration },
-    { label: 'Tipe', value: info.type }
+    { label: 'Kualitas', value: (info.available_qualities || []).join(', ') || '?' },
+    { label: 'Durasi', value: info.duration || '?' },
+    { label: 'Tipe', value: info.type || 'video' }
   ];
   const fieldsText = fields.map(f => `${f.label}: ${f.value}`).join('\n');
 
@@ -50,7 +50,7 @@ export function buildA2UIWidget(info, opts = {}) {
 
   const url = info.webpage_url || opts.url;
   const rows = [];
-  for (const q of info.available_qualities) {
+  for (const q of info.available_qualities || []) {
     if (q in QUALITY_PRESETS || q.startsWith('best')) {
       const label = q.startsWith('best') ? 'best' : q;
       rows.push({

@@ -1,6 +1,11 @@
-import youtubeDl from 'youtube-dl-exec';
-import { existsSync, mkdirSync } from 'fs';
+import { execFile } from 'child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import path from 'path';
+import crypto from 'crypto';
+import { promisify } from 'util';
+import { tmpdir } from 'os';
+
+const execFileAsync = promisify(execFile);
 
 export const QUALITY_PRESETS = {
   '480': 480,
@@ -10,6 +15,17 @@ export const QUALITY_PRESETS = {
   best: null
 };
 
+function ytdlpBin() {
+  const candidates = [
+    process.env.YTMORA_YTDLP,
+    process.env.HOME ? path.join(process.env.HOME, '.local/bin/yt-dlp') : null,
+    '/usr/local/bin/yt-dlp',
+    '/usr/bin/yt-dlp'
+  ].filter(Boolean);
+  for (const c of candidates) if (existsSync(c)) return c;
+  return 'yt-dlp';
+}
+
 export function normalizeTarget(input) {
   const s = String(input || '').trim();
   if (!s) return '';
@@ -17,39 +33,109 @@ export function normalizeTarget(input) {
   return `ytsearch1:${s}`;
 }
 
-function fmtDuration(s) {
-  if (!s) return '?';
-  s = Math.floor(s);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = s % 60;
+function fmtDuration(sec) {
+  if (!sec) return '?';
+  sec = Math.floor(sec);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
   const p = n => String(n).padStart(2, '0');
-  return h ? `${p(h)}:${p(m)}:${p(sec)}` : `${p(m)}:${p(sec)}`;
+  return h ? `${p(h)}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
 }
 
 function fmtBytes(n) {
   if (!n) return '?';
   const u = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let i = 0;
-  let v = Number(n);
-  while (v >= 1024 && i < u.length - 1) {
-    v /= 1024;
-    i++;
-  }
+  let i = 0, v = Number(n);
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
   return `${v.toFixed(1)}${u[i]}`;
 }
 
 function collectHeights(info) {
   const set = new Set();
   if (Array.isArray(info.entries)) {
-    for (const e of info.entries) {
-      if (e) for (const h of collectHeights(e)) set.add(h);
-    }
+    for (const e of info.entries) if (e) for (const h of collectHeights(e)) set.add(h);
   }
-  for (const f of info.formats || []) {
-    if (f.height) set.add(f.height);
-  }
+  for (const f of info.formats || []) if (f.height) set.add(f.height);
   return set;
+}
+
+async function runYtdlp(args) {
+  const { stdout } = await execFileAsync(ytdlpBin(), args, {
+    maxBuffer: 1024 * 1024 * 50,
+    timeout: 15 * 60 * 1000
+  });
+  return stdout;
+}
+
+export function detectKind(buf) {
+  if (!buf || buf.length < 12) return 'invalid';
+  const head = buf.subarray(0, 12);
+  const ascii = head.toString('latin1');
+
+  if (ascii.startsWith('ID3')) return 'mp3';
+  if (head[0] === 0xff && (head[1] & 0xe0) === 0xe0) return 'mp3';
+  if (ascii.slice(4, 8) === 'ftyp') return 'mp4';
+  if (ascii.startsWith('OggS')) return 'ogg';
+  if (ascii.startsWith('RIFF')) return 'wav';
+  if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return 'webm';
+  if (ascii.startsWith('fLaC')) return 'flac';
+
+  const start = buf.subarray(0, 200).toString('utf8').trimStart();
+  if (start.startsWith('<') || start.startsWith('{')) return 'text';
+
+  return 'unknown';
+}
+
+export async function ensureMp3(buffer) {
+  const kind = detectKind(buffer);
+  if (kind === 'invalid' || kind === 'text') {
+    const hint = kind === 'text' ? buffer.subarray(0, 120).toString('utf8').replace(/\s+/g, ' ') : '';
+    throw new Error(`file audio bukan audio (link expired/diblok). ${hint}`.trim());
+  }
+
+  const id = crypto.randomBytes(6).toString('hex');
+  const inPath = path.join(tmpdir(), `ytm_${id}.${kind === 'unknown' ? 'bin' : kind}`);
+  const outPath = path.join(tmpdir(), `ytm_${id}.mp3`);
+
+  try {
+    writeFileSync(inPath, buffer);
+    await execFileAsync('ffmpeg', [
+      '-y', '-i', inPath,
+      '-vn', '-map_metadata', '-1',
+      '-c:a', 'libmp3lame',
+      '-b:a', '128k',
+      '-ar', '44100',
+      '-ac', '2',
+      outPath
+    ], { maxBuffer: 1024 * 1024 * 20 });
+
+    if (!existsSync(outPath)) throw new Error('hasil konversi tidak ada');
+    const out = readFileSync(outPath);
+    if (out.length < 5000) throw new Error('hasil konversi terlalu kecil / rusak');
+    return out;
+  } finally {
+    rmSync(inPath, { force: true });
+    rmSync(outPath, { force: true });
+  }
+}
+
+export async function convertVideoToWaMp4(inputPath, outDir) {
+  const outPath = path.join(outDir, `wa_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.mp4`);
+  await execFileAsync('ffmpeg', [
+    '-y', '-i', inputPath,
+    '-map', '0:v:0',
+    '-map', '0:a?',
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '24',
+    '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    '-movflags', '+faststart',
+    outPath
+  ], { maxBuffer: 1024 * 1024 * 50, timeout: 10 * 60 * 1000 });
+  return outPath;
 }
 
 export async function getInfo(urlOrQuery) {
@@ -58,15 +144,18 @@ export async function getInfo(urlOrQuery) {
 
   try {
     const isSearch = /^ytsearch/i.test(target);
-    const raw = await youtubeDl(target, {
-      dumpSingleJson: true,
-      skipDownload: true,
-      noWarnings: true,
-      noCallHome: true,
-      noCheckCertificates: true,
-      ...(isSearch ? { noPlaylist: true } : {})
-    });
+    const args = [
+      '--dump-single-json',
+      '--skip-download',
+      '--no-warnings',
+      '--no-call-home',
+      '--no-check-certificates'
+    ];
+    if (isSearch) args.push('--no-playlist');
+    args.push(target);
 
+    const out = await runYtdlp(args);
+    const raw = JSON.parse(out);
     const info = isSearch && Array.isArray(raw.entries) && raw.entries[0] ? raw.entries[0] : raw;
 
     const isPlaylist = !isSearch && !!info.entries && ['playlist', 'multi_video'].includes(info._type);
@@ -145,97 +234,94 @@ export async function download(urlOrQuery, opts = {}) {
 
   const quality = String(opts.quality || '1080');
   const audio = !!opts.audio;
-  const audioFormat = opts.audioFormat || 'mp3';
-  const mergeFormat = opts.mergeFormat || 'mp4';
   const outDir = opts.output || path.join(process.cwd(), 'downloads');
-  const playlist = !!opts.playlist;
   const isSearch = /^ytsearch/i.test(target);
 
   mkdirSync(outDir, { recursive: true });
+  const tag = `ytm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 
   let format;
   if (audio) {
     format = 'bestaudio/best';
   } else {
-    const h = QUALITY_PRESETS[quality] ?? 1080;
+    const h = quality === 'best' ? null : (QUALITY_PRESETS[quality] ?? 1080);
     format = h === null
-      ? 'bestvideo+bestaudio/best'
-      : `bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/bestvideo+bestaudio/best`;
+      ? 'bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best'
+      : `bestvideo[height<=${h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`;
   }
 
-  const flags = {
-    format,
-    mergeOutputFormat: mergeFormat,
-    output: playlist && !isSearch
-      ? `${outDir}/%(playlist_index)s - %(title)s.%(ext)s`
-      : `${outDir}/%(title)s.%(ext)s`,
-    printJson: true,
-    noWarnings: true,
-    noProgress: true,
-    retries: 10,
-    fragmentRetries: 10,
-    socketTimeout: 15,
-    ignoreErrors: true,
-    ...(playlist && !isSearch ? { yesPlaylist: true } : {}),
-    ...(isSearch ? { noPlaylist: true } : {})
-  };
+  const args = [
+    '-f', format,
+    '--no-playlist',
+    '--no-warnings',
+    '--no-progress',
+    '--no-call-home',
+    '--no-check-certificates',
+    '-o', `${outDir}/${tag}_%(title).60s.%(ext)s`,
+    '--print-json'
+  ];
 
-  if (audio) {
-    flags.extractAudio = true;
-    flags.audioFormat = audioFormat;
-    flags.audioQuality = '0';
-  }
-  if (opts.subs) {
-    flags.writeSubs = true;
-    flags.writeAutoSubs = true;
-    flags.subLangs = opts.subLangs || 'en';
-    flags.embedSubs = true;
-  }
-  if (opts.thumbnail) {
-    flags.writeThumbnail = true;
-    flags.embedThumbnail = true;
-  }
-  if (opts.metadata) flags.embedMetadata = true;
-  if (opts.sponsorblock) flags.sponsorblockRemove = opts.sponsorblock;
-  if (opts.aria2c) flags.externalDownloader = 'aria2c';
-  if (opts.cookies) flags.cookies = opts.cookies;
+  if (!audio) args.push('--merge-output-format', 'mp4');
+  args.push(target);
 
   try {
-    const rawInfo = await youtubeDl(target, flags);
-    const info = isSearch && Array.isArray(rawInfo.entries) && rawInfo.entries[0] ? rawInfo.entries[0] : rawInfo;
-    const list = Array.isArray(info.entries) ? info.entries : [info];
-    const success = [];
-    const failed = [];
+    const out = await runYtdlp(args);
+    const lines = out.split(/\r?\n/).filter(l => l.trim().startsWith('{'));
+    if (!lines.length) return { ok: false, total: 0, success: [], failed: ['Tidak ada output JSON dari yt-dlp'] };
 
-    for (const e of list) {
-      if (!e) continue;
-      let filepath = e.requested_downloads?.[0]?.filepath || e._filename || null;
-      if (!filepath && e.title && e.ext) {
-        const cand = path.join(outDir, `${e.title}.${e.ext}`);
-        if (existsSync(cand)) filepath = cand;
-      }
-      success.push({
-        id: e.id,
-        title: e.title || '?',
-        channel: e.channel || e.uploader || null,
-        quality: e.height ? `${e.height}p` : 'audio',
-        height: e.height || null,
-        duration: fmtDuration(e.duration),
-        duration_seconds: e.duration || null,
-        size: fmtBytes(e.filesize || e.filesize_approx),
-        size_bytes: e.filesize || e.filesize_approx || null,
-        filepath,
-        webpage_url: e.webpage_url || null
-      });
+    const info = JSON.parse(lines[lines.length - 1]);
+    let filepath = info.requested_downloads?.[0]?.filepath || info._filename || null;
+
+    if (!filepath || !existsSync(filepath)) {
+      const candidates = readdirSync(outDir)
+        .filter(f => f.startsWith(tag) && !f.endsWith('.part'))
+        .map(f => ({ f, full: path.join(outDir, f), t: statSync(path.join(outDir, f)).mtimeMs }))
+        .sort((a, b) => b.t - a.t);
+      filepath = candidates[0]?.full || null;
     }
 
+    if (!filepath || !existsSync(filepath)) {
+      return { ok: false, total: 0, success: [], failed: ['File hasil download tidak ditemukan'] };
+    }
+
+    const rawPath = filepath;
+    if (opts.prepare !== false) {
+      if (audio) {
+        const mp3Buf = await ensureMp3(readFileSync(rawPath));
+        const mp3Path = path.join(outDir, `${tag}_wa.mp3`);
+        writeFileSync(mp3Path, mp3Buf);
+        rmSync(rawPath, { force: true });
+        filepath = mp3Path;
+      } else {
+        const waPath = await convertVideoToWaMp4(rawPath, outDir);
+        rmSync(rawPath, { force: true });
+        filepath = waPath;
+      }
+    }
+
+    const stat = statSync(filepath);
+    const item = {
+      id: info.id,
+      title: info.title || '?',
+      channel: info.channel || info.uploader || null,
+      quality: audio ? 'audio' : (info.height ? `${info.height}p` : (quality === 'best' ? `${info.height || '?'}p` : `${quality}p`)),
+      height: info.height || null,
+      duration: fmtDuration(info.duration),
+      duration_seconds: info.duration || null,
+      size: fmtBytes(stat.size),
+      size_bytes: stat.size,
+      filepath,
+      raw_filepath: rawPath,
+      webpage_url: info.webpage_url || target
+    };
+
     return {
-      ok: success.length > 0,
-      total: list.length,
-      success_count: success.length,
-      failed_count: failed.length,
-      success,
-      failed
+      ok: true,
+      total: 1,
+      success_count: 1,
+      failed_count: 0,
+      success: [item],
+      failed: []
     };
   } catch (e) {
     return {
