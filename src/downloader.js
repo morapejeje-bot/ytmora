@@ -34,7 +34,7 @@ export function normalizeTarget(input) {
   const s = String(input || '').trim();
   if (!s) return '';
   if (/^(https?:\/\/|ytsearch\d*:)/i.test(s)) return s;
-  return `ytsearch1:${s}`;
+  return `ytsearch5:${s}`;
 }
 
 function fmtDuration(sec) {
@@ -66,11 +66,37 @@ function collectHeights(info) {
 
 async function runYtdlp(args) {
   const { cmd, prefix } = ytdlpRunner();
-  const { stdout } = await execFileAsync(cmd, [...prefix, ...args], {
-    maxBuffer: 1024 * 1024 * 50,
-    timeout: 15 * 60 * 1000
-  });
-  return stdout;
+  try {
+    const { stdout } = await execFileAsync(cmd, [...prefix, '--js-runtimes', 'node', ...args], {
+      maxBuffer: 1024 * 1024 * 50,
+      timeout: 15 * 60 * 1000
+    });
+    return stdout;
+  } catch (e) {
+    const msg = (e.stderr || e.message || String(e)).trim().slice(0, 500);
+    throw new Error(msg);
+  }
+}
+
+async function resolveSearch(query) {
+  const rawOut = await runYtdlp([
+    '--flat-playlist',
+    '--dump-single-json',
+    '--no-warnings',
+    '--no-call-home',
+    '--no-check-certificates',
+    `ytsearch5:${query}`
+  ]);
+  const raw = JSON.parse(rawOut);
+  const entries = Array.isArray(raw.entries) ? raw.entries : [];
+  const vid = entries.find(e => {
+    const u = e.url || e.webpage_url || '';
+    return /watch\?v=|youtu\.be\//.test(u) && !u.includes('list=');
+  }) || entries.find(e => e.ie_key === 'Youtube' && e.id);
+
+  if (!vid) throw new Error(`Video tidak ditemukan untuk: ${query}`);
+  if (/^https?:\/\//.test(vid.url || '')) return vid.url;
+  return `https://www.youtube.com/watch?v=${vid.id}`;
 }
 
 export function detectKind(buf) {
@@ -144,26 +170,29 @@ export async function convertVideoToWaMp4(inputPath, outDir) {
 }
 
 export async function getInfo(urlOrQuery) {
-  const target = normalizeTarget(urlOrQuery);
+  let target = String(urlOrQuery || '').trim();
   if (!target) return { ok: false, error: 'Query/URL kosong' };
 
   try {
-    const isSearch = /^ytsearch/i.test(target);
+    const isUrl = /^https?:\/\//i.test(target);
+    if (!isUrl) {
+      target = await resolveSearch(target);
+    }
+
     const args = [
       '--dump-single-json',
       '--skip-download',
       '--no-warnings',
       '--no-call-home',
-      '--no-check-certificates'
+      '--no-check-certificates',
+      '--no-playlist',
+      target
     ];
-    if (isSearch) args.push('--no-playlist');
-    args.push(target);
 
     const out = await runYtdlp(args);
-    const raw = JSON.parse(out);
-    const info = isSearch && Array.isArray(raw.entries) && raw.entries[0] ? raw.entries[0] : raw;
+    const info = JSON.parse(out);
 
-    const isPlaylist = !isSearch && !!info.entries && ['playlist', 'multi_video'].includes(info._type);
+    const isPlaylist = !!info.entries && ['playlist', 'multi_video'].includes(info._type);
     const heights = [...collectHeights(info)].sort((a, b) => a - b);
     const maxh = heights.length ? Math.max(...heights) : 0;
 
@@ -218,15 +247,14 @@ export async function getInfo(urlOrQuery) {
       views,
       upload_date,
       thumbnail,
-      webpage_url: info.webpage_url || urlOrQuery,
+      webpage_url: info.webpage_url || target,
       is_playlist: isPlaylist,
       entry_count: isPlaylist ? entries.length : 1,
       entries,
       max_height: maxh,
       available_qualities: available,
       subtitles: subs,
-      fallback_text: fallbackLines.join('\n'),
-      query: isSearch ? urlOrQuery : undefined
+      fallback_text: fallbackLines.join('\n')
     };
   } catch (e) {
     return { ok: false, error: String(e.message || e).slice(0, 400) };
@@ -234,42 +262,46 @@ export async function getInfo(urlOrQuery) {
 }
 
 export async function download(urlOrQuery, opts = {}) {
-  const target = normalizeTarget(urlOrQuery);
+  let target = String(urlOrQuery || '').trim();
   if (!target) return { ok: false, total: 0, success: [], failed: ['Query/URL kosong'] };
 
   const quality = String(opts.quality || '1080');
   const audio = !!opts.audio;
   const outDir = opts.output || path.join(process.cwd(), 'downloads');
-  const isSearch = /^ytsearch/i.test(target);
-
-  mkdirSync(outDir, { recursive: true });
-  const tag = `ytm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-
-  let format;
-  if (audio) {
-    format = 'bestaudio/best';
-  } else {
-    const h = quality === 'best' ? null : (QUALITY_PRESETS[quality] ?? 1080);
-    format = h === null
-      ? 'bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best'
-      : `bestvideo[height<=${h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`;
-  }
-
-  const args = [
-    '-f', format,
-    '--no-playlist',
-    '--no-warnings',
-    '--no-progress',
-    '--no-call-home',
-    '--no-check-certificates',
-    '-o', `${outDir}/${tag}_%(title).60s.%(ext)s`,
-    '--print-json'
-  ];
-
-  if (!audio) args.push('--merge-output-format', 'mp4');
-  args.push(target);
 
   try {
+    const isUrl = /^https?:\/\//i.test(target);
+    if (!isUrl) {
+      target = await resolveSearch(target);
+    }
+
+    mkdirSync(outDir, { recursive: true });
+    const tag = `ytm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+    let format;
+    if (audio) {
+      format = 'bestaudio/best';
+    } else {
+      const h = quality === 'best' ? null : (QUALITY_PRESETS[quality] ?? 1080);
+      format = h === null
+        ? 'bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best'
+        : `bestvideo[height<=${h}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`;
+    }
+
+    const args = [
+      '-f', format,
+      '--no-playlist',
+      '--no-warnings',
+      '--no-progress',
+      '--no-call-home',
+      '--no-check-certificates',
+      '-o', `${outDir}/${tag}_%(title).60s.%(ext)s`,
+      '--print-json'
+    ];
+
+    if (!audio) args.push('--merge-output-format', 'mp4');
+    args.push(target);
+
     const out = await runYtdlp(args);
     const lines = out.split(/\r?\n/).filter(l => l.trim().startsWith('{'));
     if (!lines.length) return { ok: false, total: 0, success: [], failed: ['Tidak ada output JSON dari yt-dlp'] };
