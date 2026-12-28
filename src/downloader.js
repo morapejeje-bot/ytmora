@@ -15,15 +15,19 @@ export const QUALITY_PRESETS = {
   best: null
 };
 
-function ytdlpBin() {
+function ytdlpRunner() {
   const candidates = [
     process.env.YTMORA_YTDLP,
+    '/home/container/.local/bin/yt-dlp',
     process.env.HOME ? path.join(process.env.HOME, '.local/bin/yt-dlp') : null,
     '/usr/local/bin/yt-dlp',
     '/usr/bin/yt-dlp'
   ].filter(Boolean);
-  for (const c of candidates) if (existsSync(c)) return c;
-  return 'yt-dlp';
+
+  for (const c of candidates) {
+    if (existsSync(c)) return { cmd: c, prefix: [] };
+  }
+  return { cmd: 'python3', prefix: ['-m', 'yt_dlp'] };
 }
 
 export function normalizeTarget(input) {
@@ -61,7 +65,8 @@ function collectHeights(info) {
 }
 
 async function runYtdlp(args) {
-  const { stdout } = await execFileAsync(ytdlpBin(), args, {
+  const { cmd, prefix } = ytdlpRunner();
+  const { stdout } = await execFileAsync(cmd, [...prefix, ...args], {
     maxBuffer: 1024 * 1024 * 50,
     timeout: 15 * 60 * 1000
   });
